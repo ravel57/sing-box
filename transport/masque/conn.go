@@ -31,10 +31,15 @@ type httpConn interface {
 
 type quicConn struct {
 	*quic.Conn
+	transport *http3.Transport
 }
 
 func (c quicConn) Close() error {
-	return c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+	err := c.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+	if c.transport != nil {
+		_ = c.transport.Close()
+	}
+	return err
 }
 
 type Conn struct {

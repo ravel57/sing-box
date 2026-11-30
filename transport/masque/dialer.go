@@ -83,11 +83,12 @@ func dialHTTP3(ctx context.Context, options Options) (*Conn, error) {
 	// quic-go does not own the dialed packet conn, so release it when the session ends.
 	context.AfterFunc(qconn.Context(), func() { packetConn.Close() })
 	transport := &http3.Transport{EnableDatagrams: true, DisableCompression: true}
-	conn, err := establish(ctx, options, connectip.NewClientConn(transport.NewClientConn(qconn)), quicConn{qconn}, func() {
+	conn, err := establish(ctx, options, connectip.NewClientConn(transport.NewClientConn(qconn)), quicConn{Conn: qconn, transport: transport}, func() {
 		qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeRequestCanceled), "")
 	}, options.serverName())
 	if err != nil {
 		qconn.CloseWithError(quic.ApplicationErrorCode(http3.ErrCodeNoError), "")
+		_ = transport.Close()
 		return nil, err
 	}
 	return conn, nil

@@ -51,3 +51,13 @@ func writeCrashLogLine(message string) {
 func writeCrashLog(err any) {
 	writeCrashLogLine(fmt.Sprintf("FATAL: %v", err))
 }
+
+func closeCrashLog() {
+	crashLogLock.Lock()
+	file := crashLogFile
+	crashLogFile = nil
+	crashLogLock.Unlock()
+	if file != nil {
+		_ = file.Close()
+	}
+}

@@ -46,6 +46,7 @@ func RegisterOutbound(registry *outbound.Registry) {
 type Outbound struct {
 	outbound.Adapter
 	ctx          context.Context
+	cancel       context.CancelFunc
 	logger       log.ContextLogger
 	dnsRouter    adapter.DNSRouter
 	queryOptions adapter.DNSQueryOptions
@@ -85,9 +86,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if serverAddr.Port == 0 {
 		serverAddr.Port = 443
 	}
+	outboundCtx, cancel := context.WithCancel(ctx)
 	h := &Outbound{
 		Adapter:   outbound.NewAdapterWithDialerOptions(C.TypeMASQUE, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		ctx:       ctx,
+		ctx:       outboundCtx,
+		cancel:    cancel,
 		logger:    logger,
 		dnsRouter: service.FromContext[adapter.DNSRouter](ctx),
 		dialOptions: masque.Options{
@@ -116,6 +119,7 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 }
 
 func (h *Outbound) close() error {
+	h.cancel()
 	h.access.Lock()
 	h.closed = true
 	current := h.current
@@ -220,6 +224,7 @@ type tunnel struct {
 	conn      *masque.Conn
 	device    wireguard.Device
 	done      chan struct{}
+	icmpCh    chan []byte
 	closeOnce sync.Once
 }
 
@@ -246,9 +251,15 @@ func newTunnel(ctx context.Context, logger log.ContextLogger, options masque.Opt
 		device.Close()
 		return nil, err
 	}
-	t := &tunnel{conn: conn, device: device, done: make(chan struct{})}
+	t := &tunnel{
+		conn:   conn,
+		device: device,
+		done:   make(chan struct{}),
+		icmpCh: make(chan []byte, 16),
+	}
 	go t.readFromTunnel()
 	go t.writeToTunnel()
+	go t.writeICMP()
 	return t, nil
 }
 
@@ -285,6 +296,7 @@ func (t *tunnel) readFromTunnel() {
 }
 
 func (t *tunnel) writeToTunnel() {
+	defer t.close()
 	bufs := [][]byte{make([]byte, masque.MinPacketSize)}
 	sizes := []int{0}
 	for {
@@ -294,8 +306,24 @@ func (t *tunnel) writeToTunnel() {
 		if _, err := t.conn.Write(bufs[0][:sizes[0]]); err != nil {
 			var tooBig *masque.PacketTooBigError
 			if errors.As(err, &tooBig) {
-				go t.device.Write([][]byte{tooBig.ICMP}, 0)
+				select {
+				case t.icmpCh <- tooBig.ICMP:
+				default:
+				}
+				continue
 			}
+			return
+		}
+	}
+}
+
+func (t *tunnel) writeICMP() {
+	for {
+		select {
+		case <-t.done:
+			return
+		case pkt := <-t.icmpCh:
+			_, _ = t.device.Write([][]byte{pkt}, 0)
 		}
 	}
 }

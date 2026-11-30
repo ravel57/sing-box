@@ -28,9 +28,11 @@ var commandRun = &cobra.Command{
 	Use:   "run",
 	Short: "Run service",
 	Run: func(cmd *cobra.Command, args []string) {
+		defer closeCrashLog()
 		err := run()
 		if err != nil {
 			writeCrashLog(err)
+			closeCrashLog()
 			log.Fatal(err)
 		}
 	},

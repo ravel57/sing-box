@@ -92,6 +92,7 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 
 func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage == adapter.StartStateInitialize {
+		scope.Add(h.udp.Close)
 		scope.Add(h.opener.Close)
 	}
 	return nil

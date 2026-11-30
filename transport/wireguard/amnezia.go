@@ -291,10 +291,22 @@ func (b *amneziaBind) receive(packets [][]byte, sizes []int, eps []awgconn.Endpo
 		default:
 		}
 		b.logger.Error(E.Cause(err, "read packet"))
+		if b.pause != nil {
+			b.pause.WaitActiveContext(b.bindCtx)
+		}
+		select {
+		case <-b.done:
+			return 0, net.ErrClosed
+		case <-time.After(200 * time.Millisecond):
+		}
+		return 0, nil
+	}
+	remoteAddr := M.SocksaddrFromNet(addr).Unwrap()
+	if !remoteAddr.IsValid() {
 		return 0, nil
 	}
 	sizes[0] = n
-	eps[0] = remoteEndpoint(M.SocksaddrFromNet(addr).Unwrap().AddrPort())
+	eps[0] = remoteEndpoint(remoteAddr.AddrPort())
 	return 1, nil
 }
 
@@ -318,7 +330,11 @@ func (b *amneziaBind) SetMark(uint32) error { return nil }
 func (b *amneziaBind) Send(bufs [][]byte, ep awgconn.Endpoint) error {
 	udpConn, err := b.connect()
 	if err != nil {
-		time.Sleep(time.Second)
+		select {
+		case <-b.done:
+			return net.ErrClosed
+		case <-time.After(time.Second):
+		}
 		return err
 	}
 	destination := netip.AddrPort(ep.(remoteEndpoint))

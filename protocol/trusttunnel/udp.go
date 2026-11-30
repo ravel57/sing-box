@@ -23,9 +23,11 @@ type udpMux struct {
 	open    func(ctx context.Context) (net.Conn, error)
 	resolve func(ctx context.Context, domain string) ([]netip.Addr, error)
 
-	access  sync.Mutex
-	session *udpSession
-	nextID  uint16
+	openAccess sync.Mutex
+	access     sync.Mutex
+	session    *udpSession
+	nextID     uint16
+	closed     bool
 }
 
 type udpSession struct {
@@ -36,19 +38,62 @@ type udpSession struct {
 	closeCause error
 }
 
+func (m *udpMux) ensureSession(ctx context.Context) (*udpSession, error) {
+	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return nil, net.ErrClosed
+	}
+	if m.session != nil && !m.session.closed {
+		session := m.session
+		m.access.Unlock()
+		return session, nil
+	}
+	m.access.Unlock()
+
+	m.openAccess.Lock()
+	defer m.openAccess.Unlock()
+
+	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		return nil, net.ErrClosed
+	}
+	if m.session != nil && !m.session.closed {
+		session := m.session
+		m.access.Unlock()
+		return session, nil
+	}
+	m.access.Unlock()
+
+	conn, err := m.open(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	m.access.Lock()
+	if m.closed {
+		m.access.Unlock()
+		conn.Close()
+		return nil, net.ErrClosed
+	}
+	session := &udpSession{conn: conn, conns: make(map[uint16]*udpConn)}
+	m.session = session
+	m.access.Unlock()
+	go m.readLoop(session)
+	return session, nil
+}
+
 func (m *udpMux) listen(ctx context.Context) (*udpConn, error) {
+	session, err := m.ensureSession(ctx)
+	if err != nil {
+		return nil, err
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
-	if m.session == nil || m.session.closed {
-		conn, err := m.open(ctx)
-		if err != nil {
-			return nil, err
-		}
-		session := &udpSession{conn: conn, conns: make(map[uint16]*udpConn)}
-		m.session = session
-		go m.readLoop(session)
+	if m.closed || session.closed {
+		return nil, net.ErrClosed
 	}
-	session := m.session
 	var port uint16
 	for range 1 << 16 {
 		m.nextID++
@@ -73,6 +118,18 @@ func (m *udpMux) listen(ctx context.Context) (*udpConn, error) {
 	}
 	session.conns[port] = conn
 	return conn, nil
+}
+
+func (m *udpMux) Close() error {
+	m.access.Lock()
+	m.closed = true
+	session := m.session
+	m.session = nil
+	m.access.Unlock()
+	if session != nil {
+		m.closeSession(session, net.ErrClosed)
+	}
+	return nil
 }
 
 func (m *udpMux) readLoop(session *udpSession) {
@@ -185,7 +242,16 @@ func (c *udpConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 
 func (c *udpConn) resolveDestination(destination M.Socksaddr) (netip.AddrPort, error) {
 	if destination.IsFqdn() {
-		addresses, err := c.mux.resolve(context.Background(), destination.Fqdn)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-c.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		addresses, err := c.mux.resolve(ctx, destination.Fqdn)
 		if err != nil {
 			return netip.AddrPort{}, E.Cause(err, "resolve ", destination.Fqdn)
 		}

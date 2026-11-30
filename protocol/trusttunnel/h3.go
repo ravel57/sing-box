@@ -29,9 +29,11 @@ type h3Opener struct {
 	password   string
 	transport  *http3.Transport
 
-	access sync.Mutex
-	conn   *quic.Conn
-	client *http3.ClientConn
+	dialAccess sync.Mutex
+	access     sync.Mutex
+	conn       *quic.Conn
+	client     *http3.ClientConn
+	closed     bool
 }
 
 func newH3Opener(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig tls.Config, username, password string) (streamOpener, error) {
@@ -52,10 +54,32 @@ func newH3Opener(dialer N.Dialer, serverAddr M.Socksaddr, tlsConfig tls.Config, 
 
 func (o *h3Opener) session(ctx context.Context) (*http3.ClientConn, error) {
 	o.access.Lock()
-	defer o.access.Unlock()
-	if o.client != nil && o.conn.Context().Err() == nil {
-		return o.client, nil
+	if o.closed {
+		o.access.Unlock()
+		return nil, net.ErrClosed
 	}
+	if o.client != nil && o.conn.Context().Err() == nil {
+		client := o.client
+		o.access.Unlock()
+		return client, nil
+	}
+	o.access.Unlock()
+
+	o.dialAccess.Lock()
+	defer o.dialAccess.Unlock()
+
+	o.access.Lock()
+	if o.closed {
+		o.access.Unlock()
+		return nil, net.ErrClosed
+	}
+	if o.client != nil && o.conn.Context().Err() == nil {
+		client := o.client
+		o.access.Unlock()
+		return client, nil
+	}
+	o.access.Unlock()
+
 	packetConn, err := o.dialer.DialContext(ctx, N.NetworkUDP, o.serverAddr)
 	if err != nil {
 		return nil, err
@@ -73,9 +97,17 @@ func (o *h3Opener) session(ctx context.Context) (*http3.ClientConn, error) {
 		<-conn.Context().Done()
 		packetConn.Close()
 	}()
+	client := o.transport.NewClientConn(conn)
+	o.access.Lock()
+	if o.closed {
+		o.access.Unlock()
+		conn.CloseWithError(0, "")
+		return nil, net.ErrClosed
+	}
 	o.conn = conn
-	o.client = o.transport.NewClientConn(conn)
-	return o.client, nil
+	o.client = client
+	o.access.Unlock()
+	return client, nil
 }
 
 func (o *h3Opener) dropSession(client *http3.ClientConn) {
@@ -149,15 +181,26 @@ func (o *h3Opener) localAddr() net.Addr {
 	return o.conn.LocalAddr()
 }
 
-func (o *h3Opener) CloseIdleSessions() {}
+func (o *h3Opener) CloseIdleSessions() {
+	o.access.Lock()
+	conn := o.conn
+	o.client = nil
+	o.conn = nil
+	o.access.Unlock()
+	if conn != nil {
+		_ = conn.CloseWithError(0, "")
+	}
+}
 
 func (o *h3Opener) Close() error {
 	o.access.Lock()
-	defer o.access.Unlock()
-	if o.conn != nil {
-		o.conn.CloseWithError(0, "")
-		o.client = nil
-		o.conn = nil
+	o.closed = true
+	conn := o.conn
+	o.client = nil
+	o.conn = nil
+	o.access.Unlock()
+	if conn != nil {
+		_ = conn.CloseWithError(0, "")
 	}
 	return o.transport.Close()
 }

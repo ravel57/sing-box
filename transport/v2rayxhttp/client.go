@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/tls"
@@ -26,10 +27,13 @@ import (
 
 var _ adapter.V2RayClientTransport = (*Client)(nil)
 
+const maxPacketUpReadBuffer = 32 * 1024
+
 type Client struct {
-	options   option.V2RayXHTTPOptions
-	url       url.URL
-	transport http.RoundTripper
+	options     option.V2RayXHTTPOptions
+	url         url.URL
+	transport   http.RoundTripper
+	postBufPool sync.Pool
 }
 
 func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, options option.V2RayXHTTPOptions, tlsConfig tls.Config) (adapter.V2RayClientTransport, error) {
@@ -77,11 +81,29 @@ func NewClient(ctx context.Context, dialer N.Dialer, serverAddr M.Socksaddr, opt
 			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.STDConfig) (net.Conn, error) {
 				return dial(ctx, network, addr)
 			},
+			ReadIdleTimeout: 30 * time.Second,
+			PingTimeout:     15 * time.Second,
 		}
 	} else {
-		transport = &http.Transport{DialContext: dial, DialTLSContext: dial, MaxIdleConnsPerHost: 16}
+		transport = &http.Transport{
+			DialContext:         dial,
+			DialTLSContext:      dial,
+			MaxIdleConnsPerHost: 16,
+			IdleConnTimeout:     60 * time.Second,
+		}
 	}
-	return &Client{options: options, url: *u, transport: transport}, nil
+	bufSize := min(options.MaxPostSize, maxPacketUpReadBuffer)
+	return &Client{
+		options:   options,
+		url:       *u,
+		transport: transport,
+		postBufPool: sync.Pool{
+			New: func() any {
+				buf := make([]byte, bufSize)
+				return &buf
+			},
+		},
+	}, nil
 }
 
 func (c *Client) request(ctx context.Context, method, suffix string, body io.Reader) (*http.Response, error) {
@@ -162,7 +184,9 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 				_, streamErr = io.Copy(io.Discard, response.Body)
 				return
 			}
-			buffer := make([]byte, c.options.MaxPostSize)
+			bufPtr := c.postBufPool.Get().(*[]byte)
+			defer c.postBufPool.Put(bufPtr)
+			buffer := *bufPtr
 			for seq := uint64(0); ; seq++ {
 				n, err := remote.Read(buffer)
 				if err != nil {

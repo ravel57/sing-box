@@ -337,9 +337,9 @@ func (b *amneziaBind) Send(bufs [][]byte, ep awgconn.Endpoint) error {
 		}
 		return err
 	}
-	destination := netip.AddrPort(ep.(remoteEndpoint))
+	destination := net.UDPAddrFromAddrPort(netip.AddrPort(ep.(remoteEndpoint)))
 	for _, buffer := range bufs {
-		if _, err = udpConn.WriteToUDPAddrPort(buffer, destination); err != nil {
+		if _, err = udpConn.WriteTo(buffer, destination); err != nil {
 			udpConn.Close()
 			return err
 		}
